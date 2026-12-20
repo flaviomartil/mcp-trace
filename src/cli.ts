@@ -76,7 +76,12 @@ async function main(): Promise<void> {
   // The subcommand is the first positional token before `--`, skipping the
   // values of options that take one, so a filename or redaction key named
   // "inspect" or "replay" is never mistaken for a subcommand.
+  // Value tracking continues across the whole pre-separator list so options
+  // appearing after the subcommand (e.g. `inspect t.jsonl --filter --no-color`)
+  // still consume their values; only subcommand discovery stops at the first
+  // positional token.
   let subcommandAt = -1;
+  let positionalFound = false;
   for (let i = 0; i < preSepEnd; i += 1) {
     const arg = rawArgv[i];
     if (valueTakingOptions.has(arg)) {
@@ -85,8 +90,8 @@ async function main(): Promise<void> {
       continue;
     }
     if (arg.startsWith("-")) continue;
-    if (arg === "inspect" || arg === "replay") subcommandAt = i;
-    break;
+    if (!positionalFound && (arg === "inspect" || arg === "replay")) subcommandAt = i;
+    positionalFound = true;
   }
   const tracePathAt = subcommandAt !== -1 ? subcommandAt + 1 : -1;
   let noColorFlag = false;
