@@ -67,18 +67,20 @@ async function main(): Promise<void> {
   // its existing meaning (a missing filter term).
   const sepAt = rawArgv.indexOf("--");
   const preSepEnd = sepAt === -1 ? rawArgv.length : sepAt;
-  const rawFilterAt = rawArgv.indexOf("--filter");
-  const rawFilterValueAt = rawFilterAt !== -1 && rawFilterAt < preSepEnd ? rawFilterAt + 1 : -1;
-  const rawOutAt = rawArgv.indexOf("--out");
-  const rawOutValueAt = rawOutAt !== -1 && rawOutAt < preSepEnd ? rawOutAt + 1 : -1;
+  // Scan pre-separator tokens in argument order so the positions consumed as
+  // option values are exact. Independent indexOf searches misidentify a value
+  // that is itself an option name (e.g. `--out --filter`): the consumed
+  // `--filter` would then exempt the following token from color detection.
+  const valueTakingOptions = new Set(["--out", "--filter", "--redact-keys", "--timeout"]);
+  const consumedValues = new Set<number>();
   // The subcommand is the first positional token before `--`, skipping the
   // values of options that take one, so a filename or redaction key named
   // "inspect" or "replay" is never mistaken for a subcommand.
-  const valueTakingOptions = new Set(["--out", "--filter", "--redact-keys", "--timeout"]);
   let subcommandAt = -1;
   for (let i = 0; i < preSepEnd; i += 1) {
     const arg = rawArgv[i];
     if (valueTakingOptions.has(arg)) {
+      if (i + 1 < preSepEnd) consumedValues.add(i + 1);
       i += 1;
       continue;
     }
@@ -90,7 +92,7 @@ async function main(): Promise<void> {
   let noColorFlag = false;
   let colorFlag = false;
   const argv = rawArgv.filter((arg, index) => {
-    if (index >= preSepEnd || index === rawFilterValueAt || index === rawOutValueAt) return true;
+    if (index >= preSepEnd || consumedValues.has(index)) return true;
     if (index === tracePathAt && colorTokenEffect(arg) === null) return true;
     const effect = colorTokenEffect(arg);
     if (effect === "disable") noColorFlag = true;
