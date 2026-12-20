@@ -82,15 +82,26 @@ async function main(): Promise<void> {
   // positional token.
   let subcommandAt = -1;
   let positionalFound = false;
+  // The token immediately after the subcommand is the trace file path, even
+  // when it looks like an option (e.g. a file literally named `--out`), so it
+  // never consumes a following token as an option value.
+  let traceFileAt = -1;
   for (let i = 0; i < preSepEnd; i += 1) {
     const arg = rawArgv[i];
+    if (i === traceFileAt) {
+      positionalFound = true;
+      continue;
+    }
     if (valueTakingOptions.has(arg)) {
       if (i + 1 < preSepEnd) consumedValues.add(i + 1);
       i += 1;
       continue;
     }
     if (arg.startsWith("-")) continue;
-    if (!positionalFound && (arg === "inspect" || arg === "replay")) subcommandAt = i;
+    if (!positionalFound && (arg === "inspect" || arg === "replay")) {
+      subcommandAt = i;
+      traceFileAt = i + 1;
+    }
     positionalFound = true;
   }
   const tracePathAt = subcommandAt !== -1 ? subcommandAt + 1 : -1;
