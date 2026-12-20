@@ -71,12 +71,27 @@ async function main(): Promise<void> {
   const rawFilterValueAt = rawFilterAt !== -1 && rawFilterAt < preSepEnd ? rawFilterAt + 1 : -1;
   const rawOutAt = rawArgv.indexOf("--out");
   const rawOutValueAt = rawOutAt !== -1 && rawOutAt < preSepEnd ? rawOutAt + 1 : -1;
-  const subcommandAt = rawArgv.findIndex((arg) => arg === "inspect" || arg === "replay");
-  const tracePathAt = subcommandAt !== -1 && subcommandAt < preSepEnd ? subcommandAt + 1 : -1;
+  // The subcommand is the first positional token before `--`, skipping the
+  // values of options that take one, so a filename or redaction key named
+  // "inspect" or "replay" is never mistaken for a subcommand.
+  const valueTakingOptions = new Set(["--out", "--filter", "--redact-keys", "--timeout"]);
+  let subcommandAt = -1;
+  for (let i = 0; i < preSepEnd; i += 1) {
+    const arg = rawArgv[i];
+    if (valueTakingOptions.has(arg)) {
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("-")) continue;
+    if (arg === "inspect" || arg === "replay") subcommandAt = i;
+    break;
+  }
+  const tracePathAt = subcommandAt !== -1 ? subcommandAt + 1 : -1;
   let noColorFlag = false;
   let colorFlag = false;
   const argv = rawArgv.filter((arg, index) => {
-    if (index >= preSepEnd || index === rawFilterValueAt || index === rawOutValueAt || index === tracePathAt) return true;
+    if (index >= preSepEnd || index === rawFilterValueAt || index === rawOutValueAt) return true;
+    if (index === tracePathAt && colorTokenEffect(arg) === null) return true;
     const effect = colorTokenEffect(arg);
     if (effect === "disable") noColorFlag = true;
     else if (effect === "enable") colorFlag = true;
@@ -93,8 +108,14 @@ async function main(): Promise<void> {
     isTTY: Boolean(process.stderr.isTTY),
   });
   const filterAt = argv[0] === "inspect" ? argv.indexOf("--filter", 2) : -1;
+  // Help detection stops at the `--` separator so a server invoked with
+  // `mcp-trace -- cmd --help` is started rather than intercepted.
+  const helpSepAt = argv.indexOf("--");
+  const helpScanEnd = helpSepAt === -1 ? argv.length : helpSepAt;
   const wantsHelp = argv.some((arg, index) =>
-    (filterAt === -1 || index !== filterAt + 1) && (arg === "--help" || arg === "-h"),
+    index < helpScanEnd
+    && (filterAt === -1 || index !== filterAt + 1)
+    && (arg === "--help" || arg === "-h"),
   );
   if (argv.length === 0 || wantsHelp) {
     process.stdout.write(formatHelp(useColorStdout));
