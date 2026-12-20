@@ -69,10 +69,14 @@ async function main(): Promise<void> {
   const preSepEnd = sepAt === -1 ? rawArgv.length : sepAt;
   const rawFilterAt = rawArgv.indexOf("--filter");
   const rawFilterValueAt = rawFilterAt !== -1 && rawFilterAt < preSepEnd ? rawFilterAt + 1 : -1;
+  const rawOutAt = rawArgv.indexOf("--out");
+  const rawOutValueAt = rawOutAt !== -1 && rawOutAt < preSepEnd ? rawOutAt + 1 : -1;
+  const subcommandAt = rawArgv.findIndex((arg) => arg === "inspect" || arg === "replay");
+  const tracePathAt = subcommandAt !== -1 && subcommandAt < preSepEnd ? subcommandAt + 1 : -1;
   let noColorFlag = false;
   let colorFlag = false;
   const argv = rawArgv.filter((arg, index) => {
-    if (index >= preSepEnd || index === rawFilterValueAt) return true;
+    if (index >= preSepEnd || index === rawFilterValueAt || index === rawOutValueAt || index === tracePathAt) return true;
     const effect = colorTokenEffect(arg);
     if (effect === "disable") noColorFlag = true;
     else if (effect === "enable") colorFlag = true;
@@ -86,7 +90,7 @@ async function main(): Promise<void> {
   const useColorStderr = shouldUseColor({
     noColor: noColorFlag,
     color: colorFlag || undefined,
-    isTTY: process.stderr.isTTY,
+    isTTY: Boolean(process.stderr.isTTY),
   });
   const filterAt = argv[0] === "inspect" ? argv.indexOf("--filter", 2) : -1;
   const wantsHelp = argv.some((arg, index) =>
