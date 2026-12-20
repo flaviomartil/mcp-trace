@@ -4,10 +4,11 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { hasNoColorEnv, shouldUseColor, stripAnsi } from "../src/color.js";
 import { filterErrorRecords, filterTraceRecords, formatSummary, inspectTraceFile, parseTraceLines, summarizeTrace } from "../src/inspect.js";
 import { extractToolName, LineFrameParser } from "../src/parser.js";
-import { redactPayload } from "../src/proxy.js";
-import { replayTraceFile } from "../src/replay.js";
+import { formatStderrLine, redactPayload } from "../src/proxy.js";
+import { formatReplayResult, replayTraceFile } from "../src/replay.js";
 
 test("redactPayload recursively replaces sensitive values without mutating input", () => {
   const payload = {
@@ -290,11 +291,23 @@ process.stdin.on("end", () => {
 });
 
 
-function runCli(args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> {
+function runCli(
+  args: string[],
+  env?: Record<string, string | undefined>,
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
   const cliPath = resolve("dist/src/cli.js");
+  let childEnv: NodeJS.ProcessEnv | undefined;
+  if (env) {
+    childEnv = { ...process.env };
+    for (const [key, value] of Object.entries(env)) {
+      if (value === undefined) delete childEnv[key];
+      else childEnv[key] = value;
+    }
+  }
   return new Promise((resolveRun, rejectRun) => {
     const proc = spawn(process.execPath, [cliPath, ...args], {
       stdio: ["ignore", "pipe", "pipe"],
+      env: childEnv,
     });
     let stdout = "";
     let stderr = "";
@@ -730,4 +743,272 @@ test("filterTraceRecords ignores non-string method and tool names", () => {
   ].map((record) => JSON.stringify(record)).join("\n"));
   assert.deepEqual(filterTraceRecords(records, "search_docs"), [records[0]]);
   assert.deepEqual(filterTraceRecords(records, "tools/call"), [records[1]]);
+});
+
+const ANSI_ESCAPE = "\u001b[";
+
+function assertNoAnsi(text: string, label: string): void {
+  assert.equal(text.includes(ANSI_ESCAPE), false, `${label} must not contain ANSI escapes: ${JSON.stringify(text)}`);
+}
+
+function assertHasAnsi(text: string, label: string): void {
+  assert.equal(text.includes(ANSI_ESCAPE), true, `${label} must contain ANSI escapes: ${JSON.stringify(text)}`);
+}
+
+test("shouldUseColor honours NO_COLOR presence, --no-color, and TTY detection", () => {
+  // NO_COLOR disables colour by presence alone, even with an empty value.
+  assert.equal(hasNoColorEnv({}), false);
+  assert.equal(hasNoColorEnv({ NO_COLOR: "" }), true);
+  assert.equal(hasNoColorEnv({ NO_COLOR: "0" }), true);
+  assert.equal(hasNoColorEnv({ NO_COLOR: "1" }), true);
+
+  assert.equal(shouldUseColor({ env: { NO_COLOR: "" }, isTTY: true }), false);
+  assert.equal(shouldUseColor({ env: { NO_COLOR: "1" }, isTTY: true, color: true }), false);
+  assert.equal(shouldUseColor({ env: {}, noColor: true, isTTY: true }), false);
+
+  assert.equal(shouldUseColor({ env: {}, isTTY: true }), true);
+  assert.equal(shouldUseColor({ env: {}, isTTY: false }), false);
+  assert.equal(shouldUseColor({ env: {}, isTTY: undefined }), false);
+  assert.equal(shouldUseColor({ env: {}, isTTY: false, forceColor: true }), true);
+  assert.equal(shouldUseColor({ env: {}, isTTY: false, color: false }), false);
+});
+
+test("formatSummary, formatStderrLine, and formatReplayResult are ANSI-free when colour is disabled", () => {
+  const summary = summarizeTrace(parseTraceLines([
+    JSON.stringify({ ts: "t1", direction: "client->server", kind: "request", id: 1, method: "tools/call", toolName: "ping", payload: {} }),
+    JSON.stringify({ ts: "t2", direction: "server->client", kind: "response", id: 1, method: "tools/call", toolName: "ping", durationMs: 42, payload: {} }),
+    JSON.stringify({ ts: "t3", direction: "server->client", kind: "error", id: 2, method: "tools/call", toolName: "ping", durationMs: 7, errorCode: -32603, errorMessage: "boom", payload: {} }),
+  ].join("\n")));
+
+  const plain = formatSummary(summary, false);
+  assertNoAnsi(plain, "formatSummary(false)");
+  assert.match(plain, /MCP Trace Summary/);
+  assert.match(plain, /Latency:\s+avg 24\.5ms \| p95 42\.0ms \| max 42\.0ms/);
+  assertNoAnsi(formatSummary(summary, { noColor: true }), "formatSummary({noColor:true})");
+  assertNoAnsi(formatSummary(summary, { env: { NO_COLOR: "" }, isTTY: true }), "formatSummary with NO_COLOR env");
+  assertHasAnsi(formatSummary(summary, true), "formatSummary(true)");
+  assert.equal(stripAnsi(formatSummary(summary, true)), plain);
+  // Default resolution also strips back to the same plain text.
+  assert.equal(stripAnsi(formatSummary(summary)), plain);
+
+  const request = { ts: "t1", direction: "client->server" as const, kind: "request" as const, id: 1, method: "tools/call", toolName: "ping", payload: {} };
+  const error = { ts: "t2", direction: "server->client" as const, kind: "error" as const, id: 2, method: "tools/call", toolName: "ping", durationMs: 7, errorCode: -32603, errorMessage: "boom", payload: {} };
+  for (const rec of [request, error]) {
+    const plainLine = formatStderrLine(rec, false);
+    assertNoAnsi(plainLine, "formatStderrLine(false)");
+    assertHasAnsi(formatStderrLine(rec, true), "formatStderrLine(true)");
+    assert.equal(stripAnsi(formatStderrLine(rec, true)), plainLine);
+    assertNoAnsi(formatStderrLine(rec, { env: { NO_COLOR: "1" }, isTTY: true }), "formatStderrLine with NO_COLOR env");
+  }
+  assert.equal(
+    formatStderrLine(request, false),
+    "[mcp-trace] -> request #1 tools/call(ping)\n",
+  );
+
+  const replayResult = { sent: 2, received: 1, errors: 1 };
+  assert.equal(formatReplayResult(replayResult, false), "Replayed 2 messages -> 1 responses (1 errors)\n");
+  assertHasAnsi(formatReplayResult(replayResult, true), "formatReplayResult(true)");
+  assert.equal(stripAnsi(formatReplayResult(replayResult, true)), formatReplayResult(replayResult, false));
+  assertNoAnsi(formatReplayResult(replayResult, { noColor: true }), "formatReplayResult({noColor:true})");
+});
+
+test("inspectTraceFile never colours JSON and honours explicit colour preference for text", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "mcp-trace-color-inspect-"));
+  const tracePath = join(dir, "session.jsonl");
+  await writeFile(
+    tracePath,
+    JSON.stringify({ ts: "t1", direction: "server->client", kind: "response", id: 1, method: "tools/call", toolName: "ping", durationMs: 42, payload: {} }) + "\n",
+    "utf8",
+  );
+  try {
+    const plain = await inspectTraceFile(tracePath, false, undefined, false, false);
+    assertNoAnsi(plain, "inspectTraceFile plain");
+    const coloured = await inspectTraceFile(tracePath, false, undefined, false, true);
+    assertHasAnsi(coloured, "inspectTraceFile coloured");
+    assert.equal(stripAnsi(coloured), plain);
+
+    const json = await inspectTraceFile(tracePath, true, undefined, false, true);
+    assertNoAnsi(json, "inspectTraceFile json");
+    assert.equal(JSON.parse(json).totalRecords, 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("CLI accepts a global --no-color for inspect in any position and respects NO_COLOR", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "mcp-trace-color-cli-"));
+  const tracePath = join(dir, "session.jsonl");
+  await writeFile(
+    tracePath,
+    JSON.stringify({ ts: "t1", direction: "server->client", kind: "response", id: 1, method: "tools/call", toolName: "ping", durationMs: 42, payload: {} }) + "\n",
+    "utf8",
+  );
+  try {
+    for (const args of [
+      ["--no-color", "inspect", tracePath],
+      ["inspect", "--no-color", tracePath],
+      ["inspect", tracePath, "--no-color"],
+      ["inspect", tracePath],
+    ]) {
+      const result = await runCli(args, { NO_COLOR: undefined });
+      assert.equal(result.code, 0, `${args.join(" ")}: ${result.stderr}`);
+      assert.match(result.stdout, /MCP Trace Summary/);
+      assertNoAnsi(result.stdout, `inspect ${args.join(" ")}`);
+      assertNoAnsi(result.stderr, `inspect stderr ${args.join(" ")}`);
+    }
+
+    for (const env of [{ NO_COLOR: "1" }, { NO_COLOR: "" }]) {
+      const result = await runCli(["inspect", tracePath, "--color"], env);
+      assert.equal(result.code, 0, result.stderr);
+      assertNoAnsi(result.stdout, `inspect with ${JSON.stringify(env)}`);
+    }
+
+    const forced = await runCli(["inspect", tracePath, "--color"], { NO_COLOR: undefined });
+    assert.equal(forced.code, 0, forced.stderr);
+    assertHasAnsi(forced.stdout, "inspect --color on a pipe");
+    assert.match(stripAnsi(forced.stdout), /MCP Trace Summary/);
+
+    const jsonForced = await runCli(["inspect", tracePath, "--json", "--color"], { NO_COLOR: undefined });
+    assert.equal(jsonForced.code, 0, jsonForced.stderr);
+    assertNoAnsi(jsonForced.stdout, "inspect --json --color");
+    assert.equal(JSON.parse(jsonForced.stdout).totalRecords, 1);
+
+    // The token after --filter is a filter term, not the global flag.
+    const filterValue = await runCli(["inspect", tracePath, "--filter", "--no-color"]);
+    assert.equal(filterValue.code, 1);
+    assert.match(filterValue.stderr, /Usage: mcp-trace inspect/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+function runProxyCli(
+  args: string[],
+  input: string,
+  env?: Record<string, string | undefined>,
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  let childEnv: NodeJS.ProcessEnv | undefined;
+  if (env) {
+    childEnv = { ...process.env };
+    for (const [key, value] of Object.entries(env)) {
+      if (value === undefined) delete childEnv[key];
+      else childEnv[key] = value;
+    }
+  }
+  return new Promise((resolveRun, rejectRun) => {
+    const proc = spawn(process.execPath, [resolve("dist/src/cli.js"), ...args], {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: childEnv,
+    });
+    let stdout = "";
+    let stderr = "";
+    proc.stdout.on("data", (d: Buffer) => (stdout += d.toString("utf8")));
+    proc.stderr.on("data", (d: Buffer) => (stderr += d.toString("utf8")));
+    proc.on("error", rejectRun);
+    proc.on("close", (code) => resolveRun({ code, stdout, stderr }));
+    proc.stdin.end(input);
+  });
+}
+
+const MOCK_MCP_SERVER = `
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.id !== undefined) {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { ok: true, argv: process.argv.slice(2) } }) + "\\n");
+  }
+});
+`;
+
+test("CLI proxy honours --no-color and NO_COLOR on stderr logs and forwards a server --no-color untouched", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "mcp-trace-color-proxy-"));
+  const serverPath = join(dir, "mock-mcp.mjs");
+  await writeFile(serverPath, MOCK_MCP_SERVER, "utf8");
+  const request = `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" })}\n`;
+  try {
+    const plain = await runProxyCli(
+      ["--no-color", "--", process.execPath, serverPath, "--no-color"],
+      request,
+      { NO_COLOR: undefined },
+    );
+    assert.equal(plain.code, 0, plain.stderr);
+    assertNoAnsi(plain.stderr, "proxy --no-color stderr");
+    assert.match(plain.stderr, /\[mcp-trace\] -> request #1 initialize/);
+    const forwarded = JSON.parse(plain.stdout.trim());
+    assert.deepEqual(forwarded.result.argv, ["--no-color"]);
+
+    const forced = await runProxyCli(
+      ["--color", "--", process.execPath, serverPath],
+      request,
+      { NO_COLOR: undefined },
+    );
+    assert.equal(forced.code, 0, forced.stderr);
+    assertHasAnsi(forced.stderr, "proxy --color stderr");
+    assert.match(stripAnsi(forced.stderr), /\[mcp-trace\] -> request #1 initialize/);
+    assertNoAnsi(forced.stdout, "proxy stdout JSON-RPC bytes");
+
+    for (const env of [{ NO_COLOR: "1" }, { NO_COLOR: "" }]) {
+      const result = await runProxyCli(["--color", "--", process.execPath, serverPath], request, env);
+      assert.equal(result.code, 0, result.stderr);
+      assertNoAnsi(result.stderr, `proxy with ${JSON.stringify(env)}`);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("CLI replay and --help honour --no-color and NO_COLOR", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "mcp-trace-color-replay-"));
+  const serverPath = join(dir, "mock-mcp.mjs");
+  const tracePath = join(dir, "session.jsonl");
+  await writeFile(serverPath, MOCK_MCP_SERVER, "utf8");
+  await writeFile(
+    tracePath,
+    JSON.stringify({
+      ts: "2026-12-06T00:00:00.000Z",
+      direction: "client->server",
+      kind: "request",
+      id: 1,
+      method: "initialize",
+      payload: { jsonrpc: "2.0", id: 1, method: "initialize" },
+    }) + "\n",
+    "utf8",
+  );
+  try {
+    for (const args of [
+      ["--no-color", "replay", tracePath, "--", process.execPath, serverPath],
+      ["replay", "--no-color", tracePath, "--", process.execPath, serverPath],
+      ["replay", tracePath, "--no-color", "--", process.execPath, serverPath],
+      ["replay", tracePath, "--", process.execPath, serverPath],
+    ]) {
+      const result = await runCli(args, { NO_COLOR: undefined });
+      assert.equal(result.code, 0, `${args.join(" ")}: ${result.stderr}`);
+      assert.equal(result.stdout, "Replayed 1 messages -> 1 responses (0 errors)\n");
+      assertNoAnsi(result.stdout, `replay ${args.join(" ")}`);
+    }
+
+    const forced = await runCli(["replay", tracePath, "--color", "--", process.execPath, serverPath], { NO_COLOR: undefined });
+    assert.equal(forced.code, 0, forced.stderr);
+    assertHasAnsi(forced.stdout, "replay --color");
+    assert.equal(stripAnsi(forced.stdout), "Replayed 1 messages -> 1 responses (0 errors)\n");
+
+    const noColorEnv = await runCli(["replay", tracePath, "--color", "--", process.execPath, serverPath], { NO_COLOR: "" });
+    assert.equal(noColorEnv.code, 0, noColorEnv.stderr);
+    assertNoAnsi(noColorEnv.stdout, "replay with empty NO_COLOR");
+
+    const help = await runCli(["--no-color", "--help"], { NO_COLOR: undefined });
+    assert.equal(help.code, 0);
+    assert.match(help.stdout, /--no-color/);
+    assert.match(help.stdout, /NO_COLOR/);
+    assertNoAnsi(help.stdout, "--help --no-color");
+
+    const helpForced = await runCli(["--help", "--color"], { NO_COLOR: undefined });
+    assert.equal(helpForced.code, 0);
+    assertHasAnsi(helpForced.stdout, "--help --color");
+    assert.match(stripAnsi(helpForced.stdout), /Usage:/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

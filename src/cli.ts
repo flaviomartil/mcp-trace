@@ -1,7 +1,8 @@
 #!/usr/bin/env node
+import { bold, shouldUseColor } from "./color.js";
 import { inspectTraceFile } from "./inspect.js";
 import { runProxy } from "./proxy.js";
-import { replayTraceFile } from "./replay.js";
+import { formatReplayResult, replayTraceFile } from "./replay.js";
 
 const REPLAY_TIMEOUT_DEFAULT_MS = 5000;
 
@@ -11,9 +12,9 @@ const MAX_TIMEOUT_MS = 2147483647;
 const HELP = `mcp-trace v0.1.0 - Zero-dependency MCP stdio proxy, profiler & replay debugger
 
 Usage:
-  mcp-trace [--out <file.jsonl>] [--redact] [--redact-keys <k1,k2>] [--quiet] -- <server-cmd> [args...]
-  mcp-trace inspect <trace.jsonl> [--filter <term>] [--errors-only] [--json]
-  mcp-trace replay <trace.jsonl> [--timeout <ms>] -- <server-cmd> [args...]
+  mcp-trace [--out <file.jsonl>] [--redact] [--redact-keys <k1,k2>] [--quiet] [--no-color] -- <server-cmd> [args...]
+  mcp-trace inspect <trace.jsonl> [--filter <term>] [--errors-only] [--json] [--no-color]
+  mcp-trace replay <trace.jsonl> [--timeout <ms>] [--no-color] -- <server-cmd> [args...]
   mcp-trace --help
 
   --redact replaces values of known sensitive keys in recorded payloads only.
@@ -21,6 +22,9 @@ Usage:
   --redact-keys <k1,k2> extends sensitive key redaction (implies --redact).
   --filter matches inspect records by method or tool name, case-insensitively.
   --errors-only filters inspect output to error responses and their matching requests.
+  --no-color disables ANSI colour in terminal output. The NO_COLOR environment
+             variable (https://no-color.org/) has the same effect, as does
+             writing to a non-TTY stream.
 
 Examples:
   mcp-trace --out session.jsonl -- python -m my_mcp_server
@@ -29,14 +33,67 @@ Examples:
   mcp-trace replay session.jsonl --timeout 10000 -- node ./server.js
 `;
 
+function formatHelp(enabled: boolean): string {
+  if (!enabled) return HELP;
+  return HELP.replace(/^Usage:/m, bold("Usage:", true)).replace(
+    /^Examples:/m,
+    bold("Examples:", true),
+  );
+}
+
+/** Returns "disable", "enable", or null for --no-color/--color style tokens. */
+function colorTokenEffect(arg: string): "disable" | "enable" | null {
+  if (arg === "--no-color") return "disable";
+  if (arg === "--color") return "enable";
+  const eq = arg.indexOf("=");
+  if (eq === -1) return null;
+  const name = arg.slice(0, eq);
+  const value = arg.slice(eq + 1).trim().toLowerCase();
+  const truthy = value === "" || ["true", "1", "yes"].includes(value);
+  const falsy = ["false", "0", "no"].includes(value);
+  if (name === "--no-color" && truthy) return "disable";
+  if (name === "--color" && truthy) return "enable";
+  if (name === "--color" && falsy) return "disable";
+  return null;
+}
+
 async function main(): Promise<void> {
-  const argv = process.argv.slice(2);
+  const rawArgv = process.argv.slice(2);
+
+  // --no-color is global: honour it wherever it appears before the `--`
+  // separator that introduces the target server command, so a server's own
+  // --no-color argument (after `--`) is always forwarded untouched. The
+  // value following --filter is excluded, so `--filter --no-color` keeps
+  // its existing meaning (a missing filter term).
+  const sepAt = rawArgv.indexOf("--");
+  const preSepEnd = sepAt === -1 ? rawArgv.length : sepAt;
+  const rawFilterAt = rawArgv.indexOf("--filter");
+  const rawFilterValueAt = rawFilterAt !== -1 && rawFilterAt < preSepEnd ? rawFilterAt + 1 : -1;
+  let noColorFlag = false;
+  let colorFlag = false;
+  const argv = rawArgv.filter((arg, index) => {
+    if (index >= preSepEnd || index === rawFilterValueAt) return true;
+    const effect = colorTokenEffect(arg);
+    if (effect === "disable") noColorFlag = true;
+    else if (effect === "enable") colorFlag = true;
+    return effect === null;
+  });
+  const useColorStdout = shouldUseColor({
+    noColor: noColorFlag,
+    color: colorFlag || undefined,
+    isTTY: process.stdout.isTTY,
+  });
+  const useColorStderr = shouldUseColor({
+    noColor: noColorFlag,
+    color: colorFlag || undefined,
+    isTTY: process.stderr.isTTY,
+  });
   const filterAt = argv[0] === "inspect" ? argv.indexOf("--filter", 2) : -1;
   const wantsHelp = argv.some((arg, index) =>
     (filterAt === -1 || index !== filterAt + 1) && (arg === "--help" || arg === "-h"),
   );
   if (argv.length === 0 || wantsHelp) {
-    process.stdout.write(HELP);
+    process.stdout.write(formatHelp(useColorStdout));
     process.exit(0);
   }
 
@@ -51,10 +108,10 @@ async function main(): Promise<void> {
     const errorsOnly = flags.includes("--errors-only");
     const filterTerm = filterAt === -1 ? undefined : argv[filterAt + 1];
     if (filterAt !== -1 && (!filterTerm?.trim() || filterTerm.startsWith("--"))) {
-      process.stderr.write("Usage: mcp-trace inspect <trace.jsonl> [--filter <term>] [--errors-only] [--json]\n");
+      process.stderr.write("Usage: mcp-trace inspect <trace.jsonl> [--filter <term>] [--errors-only] [--json] [--no-color]\n");
       process.exit(1);
     }
-    const output = await inspectTraceFile(file, asJson, filterTerm, errorsOnly);
+    const output = await inspectTraceFile(file, asJson, filterTerm, errorsOnly, useColorStdout);
     process.stdout.write(output);
     return;
   }
@@ -63,7 +120,7 @@ async function main(): Promise<void> {
     const file = argv[1];
     const sep = argv.indexOf("--");
     if (!file || sep === -1 || sep + 1 >= argv.length) {
-      process.stderr.write("Usage: mcp-trace replay <trace.jsonl> [--timeout <ms>] -- <command> [args...]\n");
+      process.stderr.write("Usage: mcp-trace replay <trace.jsonl> [--timeout <ms>] [--no-color] -- <command> [args...]\n");
       process.exit(1);
     }
     const flags = argv.slice(2, sep);
@@ -89,9 +146,7 @@ async function main(): Promise<void> {
     }
     const [cmd, ...cmdArgs] = argv.slice(sep + 1);
     const result = await replayTraceFile(file, cmd, cmdArgs, timeoutMs);
-    process.stdout.write(
-      `Replayed ${result.sent} messages -> ${result.received} responses (${result.errors} errors)\n`,
-    );
+    process.stdout.write(formatReplayResult(result, useColorStdout));
     process.exit(result.errors > 0 ? 1 : 0);
   }
 
@@ -118,7 +173,7 @@ async function main(): Promise<void> {
   }
   const quiet = flags.includes("--quiet");
 
-  const code = await runProxy({ command, args: cmdArgs, outFile, redact, redactKeys, quiet });
+  const code = await runProxy({ command, args: cmdArgs, outFile, redact, redactKeys, quiet, color: useColorStderr });
   process.exit(code);
 }
 

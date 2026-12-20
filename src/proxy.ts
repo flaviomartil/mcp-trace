@@ -1,5 +1,13 @@
 import { spawn } from "node:child_process";
 import { createWriteStream, type WriteStream } from "node:fs";
+import {
+  bold,
+  cyan,
+  green,
+  red,
+  resolveColorPreference,
+  type ColorPreference,
+} from "./color.js";
 import { extractToolName, LineFrameParser } from "./parser.js";
 import type { JsonRpcMessage, TraceRecord } from "./types.js";
 
@@ -10,6 +18,14 @@ export interface ProxyOptions {
   redact?: boolean;
   redactKeys?: string[];
   quiet?: boolean;
+  /** Colourise live stderr logs; defaults to NO_COLOR/TTY resolution on stderr. */
+  color?: boolean;
+  /** Alias for `color`. */
+  useColor?: boolean;
+  /** Disable colour (the --no-color flag / NO_COLOR). */
+  noColor?: boolean;
+  /** Force colour even when stderr is not a TTY. */
+  forceColor?: boolean;
 }
 
 const SENSITIVE_KEYS = new Set([
@@ -51,13 +67,28 @@ interface PendingRequest {
   startedAt: number;
 }
 
-function formatStderrLine(rec: TraceRecord): string {
-  const arrow = rec.direction === "client->server" ? "->" : "<-";
+export function formatStderrLine(rec: TraceRecord, color?: ColorPreference): string {
+  const enabled = resolveColorPreference(color, process.stderr.isTTY);
+  const rawArrow = rec.direction === "client->server" ? "->" : "<-";
+  const arrow = rec.direction === "client->server" ? cyan(rawArrow, enabled) : green(rawArrow, enabled);
   const label = rec.toolName ? `${rec.method}(${rec.toolName})` : (rec.method ?? "response");
   const idPart = rec.id !== undefined && rec.id !== null ? ` #${rec.id}` : "";
   const durPart = rec.durationMs !== undefined ? ` (${rec.durationMs.toFixed(1)}ms)` : "";
-  const errPart = rec.errorMessage ? ` ERROR[${rec.errorCode}]: ${rec.errorMessage}` : "";
-  return `[mcp-trace] ${arrow} ${rec.kind}${idPart} ${label}${durPart}${errPart}\n`;
+  const errPart = rec.errorMessage ? red(` ERROR[${rec.errorCode}]: ${rec.errorMessage}`, enabled) : "";
+  return `${bold("[mcp-trace]", enabled)} ${arrow} ${rec.kind}${idPart} ${label}${durPart}${errPart}\n`;
+}
+
+function resolveProxyColor(options: ProxyOptions): boolean {
+  const preference: ColorPreference | undefined = options.noColor
+    ? { noColor: true }
+    : options.color !== undefined
+      ? options.color
+      : options.useColor !== undefined
+        ? options.useColor
+        : options.forceColor
+          ? { forceColor: true }
+          : undefined;
+  return resolveColorPreference(preference, process.stderr.isTTY);
 }
 
 export function runProxy(options: ProxyOptions): Promise<number> {
@@ -76,6 +107,7 @@ export function runProxy(options: ProxyOptions): Promise<number> {
     const outParser = new LineFrameParser();
 
     const shouldRedact = Boolean(options.redact || (options.redactKeys && options.redactKeys.length > 0));
+    const useColor = resolveProxyColor(options);
     const record = (rec: TraceRecord): void => {
       if (outStream) {
         const recorded = shouldRedact
@@ -83,7 +115,7 @@ export function runProxy(options: ProxyOptions): Promise<number> {
           : rec;
         outStream.write(`${JSON.stringify(recorded)}\n`);
       }
-      if (!options.quiet) process.stderr.write(formatStderrLine(rec));
+      if (!options.quiet) process.stderr.write(formatStderrLine(rec, useColor));
     };
 
     const handleClientMessage = (msg: JsonRpcMessage): void => {

@@ -1,5 +1,16 @@
 import { readFile } from "node:fs/promises";
+import {
+  bold,
+  dim,
+  green,
+  red,
+  resolveColorPreference,
+  type ColorPreference,
+} from "./color.js";
 import type { ToolStats, TraceRecord, TraceSummary } from "./types.js";
+
+export { hasNoColorEnv, resolveUseColor, shouldUseColor } from "./color.js";
+export type { ColorOptions, ColorPreference } from "./color.js";
 
 export function parseTraceLines(content: string): TraceRecord[] {
   const records: TraceRecord[] = [];
@@ -120,19 +131,22 @@ export function summarizeTrace(records: TraceRecord[]): TraceSummary {
   };
 }
 
-export function formatSummary(summary: TraceSummary): string {
+export function formatSummary(summary: TraceSummary, color?: ColorPreference): string {
+  const enabled = resolveColorPreference(color, process.stdout.isTTY);
   const lines = [
-    `MCP Trace Summary`,
-    `  Records:       ${summary.totalRecords} (${summary.requests} req, ${summary.responses} res, ${summary.notifications} notif, ${summary.errors} err)`,
+    bold(`MCP Trace Summary`, enabled),
+    dim(
+      `  Records:       ${summary.totalRecords} (${summary.requests} req, ${summary.responses} res, ${summary.notifications} notif, ${summary.errors} err)`,
+      enabled,
+    ),
     `  Latency:       avg ${summary.avgLatencyMs.toFixed(1)}ms | p95 ${summary.p95LatencyMs.toFixed(1)}ms | max ${summary.maxLatencyMs.toFixed(1)}ms`,
   ];
 
   if (summary.tools.length > 0) {
-    lines.push("", "  Tools:");
+    lines.push("", bold("  Tools:", enabled));
     for (const t of summary.tools) {
-      lines.push(
-        `    - ${t.name}: ${t.calls} calls, ${t.errors} errors, avg ${t.avgMs.toFixed(1)}ms, p95 ${t.p95Ms.toFixed(1)}ms, max ${t.maxMs.toFixed(1)}ms`,
-      );
+      const text = `- ${t.name}: ${t.calls} calls, ${t.errors} errors, avg ${t.avgMs.toFixed(1)}ms, p95 ${t.p95Ms.toFixed(1)}ms, max ${t.maxMs.toFixed(1)}ms`;
+      lines.push(`    ${t.errors > 0 ? red(text, enabled) : green(text, enabled)}`);
     }
   }
 
@@ -144,15 +158,18 @@ export async function inspectTraceFile(
   asJson = false,
   filterTerm?: string,
   errorsOnly = false,
+  color?: ColorPreference,
 ): Promise<string> {
   const content = await readFile(filePath, "utf8");
   const parsedRecords = parseTraceLines(content);
   let records = errorsOnly ? filterErrorRecords(parsedRecords) : parsedRecords;
   if (filterTerm) records = filterTraceRecords(records, filterTerm);
   const summary = summarizeTrace(records);
+  // JSON output is never coloured, so it stays machine-parseable.
   if (asJson) return `${JSON.stringify(summary, null, 2)}\n`;
+  const enabled = resolveColorPreference(color, process.stdout.isTTY);
   if (errorsOnly && summary.errors === 0) {
-    return "MCP Trace Summary\n  No errors found in trace.\n";
+    return `${bold("MCP Trace Summary", enabled)}\n  No errors found in trace.\n`;
   }
-  return formatSummary(summary);
+  return formatSummary(summary, enabled);
 }

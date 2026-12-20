@@ -1,8 +1,18 @@
 import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
+import { green, red, resolveColorPreference, type ColorPreference } from "./color.js";
 import { parseTraceLines } from "./inspect.js";
 import { LineFrameParser } from "./parser.js";
 import type { JsonRpcMessage } from "./types.js";
+
+export function formatReplayResult(
+  result: Pick<ReplayResult, "sent" | "received" | "errors">,
+  color?: ColorPreference,
+): string {
+  const enabled = resolveColorPreference(color, process.stdout.isTTY);
+  const text = `Replayed ${result.sent} messages -> ${result.received} responses (${result.errors} errors)`;
+  return `${result.errors > 0 ? red(text, enabled) : green(text, enabled)}\n`;
+}
 
 export interface ReplayResult {
   sent: number;
