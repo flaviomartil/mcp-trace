@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { readFileSync } from "node:fs";
 import { diffTraceFiles } from "./diff.js";
 import { exportTraceFile, type ExportFormat } from "./export.js";
 import { evaluateInspectGates, inspectTrace, parseIsoTimestamp } from "./inspect.js";
@@ -13,7 +14,20 @@ const REPLAY_TIMEOUT_DEFAULT_MS = 5000;
 /** The longest delay setTimeout honours; above this Node fires the timer immediately. */
 const MAX_TIMEOUT_MS = 2147483647;
 
-const HELP = `mcp-trace v0.1.0 - Zero-dependency MCP stdio proxy, profiler & replay debugger
+function packageVersion(): string {
+  try {
+    const pkg = JSON.parse(
+      readFileSync(new URL("../../package.json", import.meta.url), "utf8"),
+    ) as { version?: unknown };
+    return typeof pkg.version === "string" ? pkg.version : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+const VERSION = packageVersion();
+
+const HELP = `mcp-trace v${VERSION} - Zero-dependency MCP stdio proxy, profiler & replay debugger
 
 Usage:
   mcp-trace [--out <file.jsonl>] [--max-size <bytes>] [--redact] [--redact-keys <k1,k2>] [--strip-payloads] [--quiet] -- <server-cmd> [args...]
@@ -24,6 +38,7 @@ Usage:
   mcp-trace tail <trace.jsonl> [--filter <term>]
   mcp-trace merge <a.jsonl> <b.jsonl> [...] [--out <file>]
   mcp-trace validate <trace.jsonl> [--json]
+  mcp-trace --version
   mcp-trace --help
 
   --max-size <bytes> rotates --out between records and keeps two previous files.
@@ -65,6 +80,11 @@ async function main(): Promise<void> {
   );
   if (argv.length === 0 || wantsHelp) {
     process.stdout.write(HELP);
+    process.exit(0);
+  }
+
+  if (argv[0] === "--version" || argv[0] === "-v") {
+    process.stdout.write(`${VERSION}\n`);
     process.exit(0);
   }
 

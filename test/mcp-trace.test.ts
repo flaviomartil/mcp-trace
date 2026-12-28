@@ -385,6 +385,19 @@ test("HELP and the replay usage line document --timeout", async () => {
   assert.match(noTarget.stderr, /--timeout <ms>/);
 });
 
+test("--version and -v print the package version and exit 0", async () => {
+  const pkg = JSON.parse(await readFile(resolve("package.json"), "utf8")) as { version: string };
+
+  for (const flag of ["--version", "-v"]) {
+    const result = await runCli([flag]);
+    assert.equal(result.code, 0);
+    assert.equal(result.stdout.trim(), pkg.version);
+  }
+
+  const help = await runCli(["--help"]);
+  assert.match(help.stdout, /mcp-trace --version/);
+});
+
 test("replay accepts a positive --timeout and still replays the trace", async () => {
   const dir = await mkdtemp(join(tmpdir(), "mcp-trace-timeout-"));
   const serverPath = join(dir, "mock-mcp.mjs");
