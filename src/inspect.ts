@@ -1,5 +1,16 @@
 import { readFile } from "node:fs/promises";
+import {
+  bold,
+  dim,
+  green,
+  red,
+  resolveColorPreference,
+  type ColorPreference,
+} from "./color.js";
 import type { SlowCall, ToolStats, TraceRecord, TraceSummary } from "./types.js";
+
+export { hasNoColorEnv, resolveUseColor, shouldUseColor } from "./color.js";
+export type { ColorOptions, ColorPreference } from "./color.js";
 
 export function parseTraceLines(content: string): TraceRecord[] {
   const records: TraceRecord[] = [];
@@ -224,21 +235,24 @@ function formatHistogram(buckets?: LatencyBucket[]): string[] {
   })];
 }
 
-export function formatSummary(summary: InspectSummary): string {
+export function formatSummary(summary: InspectSummary, color?: ColorPreference): string {
+  const enabled = resolveColorPreference(color, process.stdout.isTTY);
   const lines = [
-    `MCP Trace Summary`,
-    `  Records:       ${summary.totalRecords} (${summary.requests} req, ${summary.responses} res, ${summary.notifications} notif, ${summary.errors} err)`,
+    bold(`MCP Trace Summary`, enabled),
+    dim(
+      `  Records:       ${summary.totalRecords} (${summary.requests} req, ${summary.responses} res, ${summary.notifications} notif, ${summary.errors} err)`,
+      enabled,
+    ),
     `  Latency:       avg ${summary.avgLatencyMs.toFixed(1)}ms | p95 ${summary.p95LatencyMs.toFixed(1)}ms | max ${summary.maxLatencyMs.toFixed(1)}ms`,
   ];
 
   lines.push(...formatHistogram(summary.latencyHistogram));
 
   if (summary.tools.length > 0) {
-    lines.push("", "  Tools:");
+    lines.push("", bold("  Tools:", enabled));
     for (const t of summary.tools) {
-      lines.push(
-        `    - ${t.name}: ${t.calls} calls, ${t.errors} errors, avg ${t.avgMs.toFixed(1)}ms, p95 ${t.p95Ms.toFixed(1)}ms, max ${t.maxMs.toFixed(1)}ms`,
-      );
+      const text = `- ${t.name}: ${t.calls} calls, ${t.errors} errors, avg ${t.avgMs.toFixed(1)}ms, p95 ${t.p95Ms.toFixed(1)}ms, max ${t.maxMs.toFixed(1)}ms`;
+      lines.push(`    ${t.errors > 0 ? red(text, enabled) : green(text, enabled)}`);
     }
   }
 
@@ -246,6 +260,7 @@ export function formatSummary(summary: InspectSummary): string {
 }
 
 export interface InspectOptions {
+  color?: ColorPreference;
   asJson?: boolean;
   filterTerm?: string;
   errorsOnly?: boolean;
@@ -285,7 +300,7 @@ export async function inspectTrace(
   filePath: string,
   options: InspectOptions = {},
 ): Promise<{ output: string; summary: InspectSummary }> {
-  const { asJson = false, filterTerm, errorsOnly = false, histogram = false, slowMs, sinceMs, untilMs } = options;
+  const { asJson = false, filterTerm, errorsOnly = false, histogram = false, slowMs, sinceMs, untilMs, color } = options;
   const content = await readFile(filePath, "utf8");
   // Slice the time window first so --errors-only only pairs errors with requests inside it.
   const parsedRecords = filterTimeRange(parseTraceLines(content), { sinceMs, untilMs });
@@ -296,12 +311,14 @@ export async function inspectTrace(
     summary.slowMs = slowMs;
     summary.slowCalls = findSlowCalls(records, slowMs);
   }
+  // JSON output is never coloured, so it stays machine-parseable.
   if (asJson) return { output: `${JSON.stringify(summary, null, 2)}\n`, summary };
+  const enabled = resolveColorPreference(color, process.stdout.isTTY);
   const slowSection = summary.slowCalls ? `\n${formatSlowCalls(summary.slowCalls, slowMs!)}` : "";
   if (errorsOnly && summary.errors === 0) {
-    return { output: `${["MCP Trace Summary", "  No errors found in trace.", ...formatHistogram(summary.latencyHistogram), ""].join("\n")}${slowSection}`, summary };
+    return { output: `${[bold("MCP Trace Summary", enabled), "  No errors found in trace.", ...formatHistogram(summary.latencyHistogram), ""].join("\n")}${slowSection}`, summary };
   }
-  return { output: `${formatSummary(summary)}${slowSection}`, summary };
+  return { output: `${formatSummary(summary, enabled)}${slowSection}`, summary };
 }
 
 export async function inspectTraceFile(
@@ -309,7 +326,8 @@ export async function inspectTraceFile(
   asJson = false,
   filterTerm?: string,
   errorsOnly = false,
+  color?: ColorPreference,
 ): Promise<string> {
-  const { output } = await inspectTrace(filePath, { asJson, filterTerm, errorsOnly });
+  const { output } = await inspectTrace(filePath, { asJson, filterTerm, errorsOnly, color });
   return output;
 }

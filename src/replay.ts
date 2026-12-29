@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
+import { green, red, resolveColorPreference, type ColorPreference } from "./color.js";
 import { parseTraceLines } from "./inspect.js";
 import { LineFrameParser } from "./parser.js";
 import type { JsonRpcMessage } from "./types.js";
@@ -9,6 +10,19 @@ export interface ReplayMismatch {
   reason: "missing-response" | "unexpected-response" | "value-mismatch";
   expected?: JsonRpcMessage;
   actual?: JsonRpcMessage;
+}
+
+export function formatReplayResult(
+  result: Pick<ReplayResult, "sent" | "received" | "errors"> & { mismatches?: ReplayMismatch[] },
+  color?: ColorPreference,
+  strict = false,
+): string {
+  const enabled = resolveColorPreference(color, process.stdout.isTTY);
+  const mismatchPart = strict ? `, ${result.mismatches?.length ?? 0} mismatches` : "";
+  const text = `Replayed ${result.sent} messages -> ${result.received} responses (${result.errors} errors${mismatchPart})`;
+  const hasProblems = result.errors > 0 || (strict && (result.mismatches?.length ?? 0) > 0);
+  return `${hasProblems ? red(text, enabled) : green(text, enabled)}
+`;
 }
 
 export interface ReplayResult {
